@@ -196,11 +196,13 @@ app.use('/uploads/:filename', async (req, res, next) => {
 console.log('📁 Uploads served from:', uploadDir);
 console.log('📁 Uploads fallback   :', projectUploadDir);
 
-const storage = multer.diskStorage({
-    destination: (req, file, cb) => cb(null, uploadDir),
-    filename: (req, file, cb) => cb(null, Date.now() + '-' + file.originalname)
-});
-const upload = multer({ storage: storage });
+const storage = process.env.VERCEL
+    ? multer.memoryStorage()
+    : multer.diskStorage({
+        destination: (req, file, cb) => cb(null, uploadDir),
+        filename: (req, file, cb) => cb(null, Date.now() + '-' + file.originalname)
+    });
+const upload = multer({ storage });
 
 // Graceful 404 for missing upload files (replaces ugly "Cannot GET /uploads/...")
 app.use('/uploads', (req, res) => {
@@ -248,13 +250,15 @@ localDB.on('error', () => {
     console.warn('💡 INFO: Local MongoDB not found. App will run in Cloud-Only mode.');
 });
 
-atlasDB.on('connected', () => console.log('🌐 CLOUD ACTIVE: Connected to MongoDB Atlas'));
+atlasDB.on('connecting', () => console.log('⏳ ATLAS: Attempting to connect to Cloud Database...'));
+atlasDB.on('connected', () => console.log('🌐 CLOUD ACTIVE: Connected to MongoDB Atlas (Snehal)'));
 atlasDB.on('error', (err) => {
     console.error('❌ ATLAS CONNECTION ERROR:', err.message);
     console.log('🔌 Retrying cloud connection in background...');
     // Auto-retry every 30 seconds if disconnected
     setTimeout(() => {
         if (atlasDB.readyState === 0) {
+            console.log('🔄 ATLAS: Retrying connection to Cloud...');
             atlasDB.openUri(ATLAS_URI, {
                 serverSelectionTimeoutMS: 15000,
                 connectTimeoutMS: 15000,
@@ -281,11 +285,14 @@ function getSmartModel(local, atlas) {
  * Performs a robust fetch: Uses Local if available and NOT empty.
  * Fallbacks to Atlas if Local is missing OR empty (new installations).
  */
-async function fetchSmart(localModel, atlasModel, query = {}, sort = {}, autoSeed = false) {
+async function fetchSmart(localModel, atlasModel, query = {}, sort = {}, limit = 0, autoSeed = false) {
     // 1. Try Local First
     try {
         if (localDB.readyState === 1) {
-            const localResults = await localModel.find(query).sort(sort).lean();
+            let q = localModel.find(query).sort(sort).lean();
+            if (limit > 0) q = q.limit(limit);
+            const localResults = await q;
+            
             if (localResults && (Array.isArray(localResults) ? localResults.length > 0 : true)) {
                 return localResults;
             }
@@ -298,7 +305,9 @@ async function fetchSmart(localModel, atlasModel, query = {}, sort = {}, autoSee
     try {
         if (atlasDB && atlasDB.readyState !== 0) {
             console.log(`📡 [SmartFetch] Falling back to Atlas for ${localModel.modelName}...`);
-            const cloudResults = await atlasModel.find(query).sort(sort).lean();
+            let q = atlasModel.find(query).sort(sort).lean();
+            if (limit > 0) q = q.limit(limit);
+            const cloudResults = await q;
             
             // 3. Auto-Seed locally if requested and data found
             if (autoSeed && cloudResults && cloudResults.length > 0 && localDB.readyState === 1) {
@@ -1188,24 +1197,42 @@ app.post('/api/leaves/apply', upload.single('document'), async (req, res) => {
             return res.status(400).json({ success: false, error: "Invalid Employee Code or Total Days." });
         }
 
-        // --- 4. SR NO DUPLICATE HANDLING (AUTO-SUFFIX) ---
-        let finalizedSrNo = String(sr_no || '0').trim();
-        const baseSrNo = finalizedSrNo;
-        
-        const existing = await fetchSmart(Leave, AtlasLeave, { 
-            $or: [ { sr_no: finalizedSrNo }, { sr_no: Number(finalizedSrNo) || -8888 } ]
-        });
+        // --- 4. SR NO AUTOGENERATION (STRICTLY NUMERIC) ---
+        // 1. Get current session year (e.g. "2025")
+        const sessLabel = activeSession?.sessionName || "2025-2026";
+        const sessBase = sessLabel.split('-')[0];
 
-        if (existing.length > 0) {
-            let suffix = 1;
-            while (true) {
-                let candidate = `${baseSrNo}-${suffix}`;
-                const check = await fetchSmart(Leave, AtlasLeave, { sr_no: candidate });
-                if (check.length === 0) {
-                    finalizedSrNo = candidate;
-                    break;
-                }
-                suffix++;
+        // 2. Search for the latest 100 records in this cycle (sessionYear*)
+        // This ensures a clean numeric autoincrement even across session format changes
+        const scan = await fetchSmart(Leave, AtlasLeave, { 
+            sessionName: { $regex: new RegExp("^" + sessBase) }
+        }, { sr_no: -1 }, 100);
+        
+        let mSr = 0;
+        for (let l of scan) {
+            const val = Number(l.sr_no);
+            if (!isNaN(val) && val > mSr) mSr = val;
+        }
+        
+        const finalizedSrNo = mSr + 1;
+
+        // On Vercel: file is in memory buffer, so generate a name and save to Atlas directly
+        let docFilename = null;
+        if (req.file) {
+            if (process.env.VERCEL && req.file.buffer) {
+                docFilename = Date.now() + '-' + req.file.originalname;
+                const base64Data = req.file.buffer.toString('base64');
+                try {
+                    await performDualWrite(CloudFile, AtlasCloudFile, {
+                        filename: docFilename,
+                        data: base64Data,
+                        mimetype: req.file.mimetype,
+                        size: req.file.size,
+                        atlasSynced: true
+                    }, { filename: docFilename });
+                } catch (e) { console.error('[Vercel Upload] Failed to store file:', e.message); }
+            } else {
+                docFilename = req.file.filename;
             }
         }
 
@@ -1220,7 +1247,7 @@ app.post('/api/leaves/apply', upload.single('document'), async (req, res) => {
             To: To || "",
             "Total Days": totalDaysNum,
             sessionName: activeSession?.sessionName || "2025-26",
-            document: req.file ? req.file.filename : null,
+            document: docFilename,
             Status: (req.body.Applied_By_Admin === 'true' || (Role && String(Role).includes('Admin'))) ? 'Approved' : 'Pending',
             Reason: Reason || "",
             VAL_working_dates: Type_of_Leave?.toUpperCase() === 'VAL' ? VAL_working_dates?.trim() : undefined
@@ -1228,8 +1255,8 @@ app.post('/api/leaves/apply', upload.single('document'), async (req, res) => {
 
         res.json({ success: true, data: savedLeave });
 
-        // Push to cloud if a document was uploaded
-        if (req.file) {
+        // Push to cloud if a document was uploaded (non-Vercel only — Vercel already saved above)
+        if (req.file && !process.env.VERCEL) {
             pushFileToCloud(req.file.filename).catch(() => {});
         }
 
@@ -1559,14 +1586,32 @@ app.get('/api/leaves/check-sr-no/:srNo', async (req, res) => {
 // Get next GLOBAL Sr. No (continuous across all staff — 1, 2, 3, ...)
 app.get('/api/leaves/next-sr-no/:empCode', async (req, res) => {
     try {
-        // High-performance search for latest numeric Sr No across ALL leaves
-        // We filter for numeric values only so suffixed IDs (like 514-1) don't disrupt the numeric sequence
-        const latestLeaves = await fetchSmart(Leave, AtlasLeave, { sr_no: { $type: "number" } }, { sr_no: -1 });
-        const latest = latestLeaves[0];
+        // 1. Get current session with aggressive format support (ignores -26 vs -2026 differences)
+        const sessions = await fetchSmart(Session, AtlasSession, {}, { updatedAt: -1 }, 1);
+        const active = sessions[0];
+        const sessionLabel = active ? String(active.sessionName) : "2025-2026";
+        const sessionBase = sessionLabel.split('-')[0]; // e.g. "2025"
+
+        // 2. Search for the latest 100 records starting with this year
+        // This makes the search session-resilient and handles both string/number types
+        const recentLeaves = await fetchSmart(Leave, AtlasLeave, { 
+            sessionName: { $regex: new RegExp("^" + sessionBase) } 
+        }, { sr_no: -1 }, 100);
         
-        const nextSrNo = latest && latest.sr_no ? Number(latest.sr_no) + 1 : 1;
+        let maxSr = 0;
+        for (let l of recentLeaves) {
+            const val = Number(l.sr_no);
+            if (!isNaN(val) && val > maxSr) {
+                maxSr = val;
+            }
+        }
+
+        const nextSrNo = maxSr + 1;
+        
+        console.log(`[SR_Auto] Calculated next SR: ${nextSrNo} for Year: ${sessionBase} (Checked 100 records, Max found: ${maxSr})`);
         res.json({ nextSrNo });
     } catch (err) {
+        console.error('SR Auto-Calc Error:', err);
         res.json({ nextSrNo: 1 });
     }
 });
