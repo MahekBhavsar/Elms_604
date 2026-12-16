@@ -14,6 +14,7 @@ export class Login {
   loginForm = { email: '', password: '' };
   rememberMe = false;
   errorMsg = '';
+  loading = false;
 
   constructor(private http: HttpClient, private router: Router) {}
 
@@ -28,6 +29,9 @@ export class Login {
   }
 
   onLogin() {
+    if (this.loading) return;
+    this.loading = true;
+    this.errorMsg = '';
     this.http.post('/api/login', this.loginForm).subscribe({
       next: (res: any) => {
         sessionStorage.setItem('user', JSON.stringify(res));
@@ -46,6 +50,7 @@ export class Login {
         }
       },
       error: (err) => {
+        this.loading = false;
         const raw = err?.error?.error || err?.error?.message || err?.message || err?.statusText;
         this.errorMsg = typeof raw === 'string' ? raw : 'Connection failed. Please check your credentials and try again.';
       }
