@@ -6,7 +6,7 @@ import { isPlatformBrowser, CommonModule } from '@angular/common';
 import { HttpClient } from '@angular/common/http';
 import { StaffSidebar } from '../staff-sidebar/staff-sidebar';
 import { Chart, registerables } from 'chart.js';
-import { forkJoin, of } from 'rxjs';
+import { of } from 'rxjs';
 import { catchError, timeout } from 'rxjs/operators';
 import { LanguageService } from '../../../shared/language.service';
 
@@ -75,142 +75,52 @@ export class StaffDashbored implements OnInit, AfterViewInit, OnDestroy {
       cachedSession = sessionStorage.getItem('activeSessionName');
     }
 
-    forkJoin({
-      session: this.http.get<any>('/api/active-session').pipe(timeout(8000), catchError(() => of({ sessionName: 'Not Set' }))),
-      rules: this.http.get<any[]>('/api/leave-types').pipe(timeout(8000), catchError(() => of([]))),
-      history: this.http.get<any[]>(`/api/leaves/staff/${this.user.empCode || this.user.Employee_Code}`).pipe(timeout(8000), catchError(() => of([])))
-    }).subscribe({
+    const empCode = this.user.empCode || this.user.Employee_Code;
+    this.http.get<any>(`/api/staff-dashboard/${empCode}`).pipe(
+      timeout(15000),
+      catchError(() => of(null))
+    ).subscribe({
       next: (res) => {
+        if (!res) { this.dataReady = true; this.cdr.detectChanges(); return; }
         try {
-          const currentSessionLabel = cachedSession || res.session?.sessionName || 'Not Set';
-          this.activeSession = res.session && res.session.sessionName !== 'Not Set' ? res.session : { sessionName: currentSessionLabel };
-
+          this.activeSession = res.session;
+          const sessionName = res.session?.sessionName || 'Not Set';
           if (isPlatformBrowser(this.platformId)) {
-            sessionStorage.setItem('activeSessionName', currentSessionLabel);
+            sessionStorage.setItem('activeSessionName', sessionName);
           }
-          this.cdr.detectChanges();
 
-          // 0. Calculate Session Stats
-          const sessionHistory = res.history.filter((l: any) => 
-            normalize(l.sessionName) === normalize(currentSessionLabel)
+          const sessionHistory = (res.history || []).filter((l: any) =>
+            String(l.sessionName || '').trim() === String(sessionName).trim()
           );
           this.leaveStats = {
             approved: sessionHistory.filter((l: any) => this.isApproved(l.Status)).length,
             pending: sessionHistory.filter((l: any) => (l.Status || '').toLowerCase().trim() === 'pending').length,
             rejected: sessionHistory.filter((l: any) => (l.Status || '').toLowerCase().trim() === 'rejected').length
           };
-          
-          // INSTANTLY clear the placeholder & render the Status History Chart!
-          // We do not hold the status chart hostage waiting for the slow balance APIs over the network!
+
+          this.quotaCards = Object.entries(res.balances || {}).map(([name, b]: [string, any]) => ({
+            name,
+            remaining: b.balance,
+            used: b.used,
+            limit: b.limit,
+            percent: b.limit > 0 ? (b.used / b.limit) * 100 : 0,
+            isIncrementing: ['VAL', 'AL'].includes(name),
+            isCarryForward: b.can_carry_forward,
+            carryForward: 0
+          }));
+
+          this.dataReady = true;
           this.cdr.detectChanges();
-          this.ngZone.runOutsideAngular(() => {
-            setTimeout(() => {
-              if (this.statusChartRef) this.renderStatusChart();
-              if (this.statusChartRef) {
-                // Ensure placeholder opacity goes 0 for instant switch
-                this.statusChartRef.nativeElement.classList.remove('invisible');
-              }
-            }, 50);
-          });
-
-          // 1. Filter rules for CURRENT session using Perfect Match logic
-          function normalize(v: any) { return String(v || '').trim(); }
-          const userDept = normalize(this.user.dept_code !== undefined ? this.user.dept_code : this.user.Dept_Code);
-          const userStaffType = normalize(this.user.staffType || 'Teaching').toLowerCase();
-
-          const allApplicableRules = res.rules.filter(r => {
-            const rSession = normalize(r.sessionName);
-            if (rSession !== normalize(currentSessionLabel)) return false;
-
-            const rDept = normalize(r.dept_code);
-            return userDept === rDept || rDept === '0' || rDept === '';
-          });
-
-          // 2. Pick the BEST record for each leave name
-          const bestRulesMap = new Map<string, any>();
-          allApplicableRules.forEach(r => {
-            const name = r.leave_name.toUpperCase().trim();
-            const rStaffType = normalize(r.staffType || 'All').toLowerCase();
-            const existing = bestRulesMap.get(name);
-
-            if (!existing) {
-              bestRulesMap.set(name, r);
-            } else {
-              const existingStaffType = normalize(existing.staffType || 'All').toLowerCase();
-              if (rStaffType === userStaffType) {
-                bestRulesMap.set(name, r);
-              } else if (rStaffType === 'all' && existingStaffType !== userStaffType) {
-                bestRulesMap.set(name, r);
-              }
-            }
-          });
-          
-          let currentRulesToUse = Array.from(bestRulesMap.values());
-
-          // 3. Fallback: If no rules found for active session, show standard default set
-          if (currentRulesToUse.length === 0 && currentSessionLabel && currentSessionLabel !== "Not Set") {
-            const defaultNames = ['CL', 'SL', 'AL', 'VAL', 'EL'];
-            currentRulesToUse = defaultNames.map(name => ({
-              leave_name: name,
-              total_yearly_limit: 12,
-              can_carry_forward: ['SL', 'EL'].includes(name)
-            }));
-          }
-
-          if (currentRulesToUse.length === 0) {
-            this.dataReady = true;
-            this.cdr.detectChanges();
-            this.tryRenderCharts();
-            return;
-          }
-
-          // 4. Fetch balances specifically for THIS session
-          const balanceRequests = currentRulesToUse.map(r => 
-            this.http.get<any>(`/api/leaves/balance/${this.user.empCode}/${r.leave_name}?sessionName=${currentSessionLabel}`)
-            .pipe(timeout(8000), catchError(() => of({ balance: 0, usedThisYear: 0, limit: r.total_yearly_limit || 12 })))
-          );
-
-          forkJoin(balanceRequests).subscribe({
-            next: (balances: any[]) => {
-              this.quotaCards = currentRulesToUse.map((rule, i) => {
-                const b = balances[i] || {};
-                const name = rule.leave_name.toUpperCase().trim();
-                const used = b.usedThisYear ?? 0;
-                const limit = b.limit || rule.total_yearly_limit || 12;
-                return {
-                  name: name,
-                  remaining: b.balance ?? 0,
-                  used: used,
-                  limit: limit,
-                  percent: limit > 0 ? (used / limit) * 100 : 0,
-                  isIncrementing: b.isIncrementing || ['VAL', 'AL'].includes(name),
-                  isCarryForward: rule.can_carry_forward,
-                  carryForward: b.carryForward || 0
-                };
-              });
-              
-              this.dataReady = true;
-              this.cdr.detectChanges();
-              this.tryRenderCharts();
-
-              // Check for status changes (Desktop Notifications)
-              this.checkStatusChanges(res.history);
-            },
-            error: (err) => {
-              console.error("Balance fetch error:", err);
-              this.dataReady = true;
-              this.cdr.detectChanges();
-            }
-          });
-
+          this.tryRenderCharts();
+          this.checkStatusChanges(res.history);
         } catch (e) {
-          console.error("Dashboard calculation error:", e);
+          console.error('Dashboard calculation error:', e);
           this.dataReady = true;
           this.cdr.detectChanges();
         }
       },
       error: (err) => {
-        console.error("Dashboard API error:", err);
+        console.error('Dashboard API error:', err);
         this.dataReady = true;
         this.cdr.detectChanges();
       }

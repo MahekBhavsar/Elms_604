@@ -4,7 +4,7 @@ import { Router } from '@angular/router';
 import { HttpClient } from '@angular/common/http';
 import { AdminSidebar } from '../admin-sidebar/admin-sidebar';
 import { Chart, registerables } from 'chart.js';
-import { forkJoin, of } from 'rxjs';
+import { of } from 'rxjs';
 import { catchError, timeout } from 'rxjs/operators';
 import { LanguageService } from '../../../../shared/language.service';
 
@@ -73,132 +73,51 @@ export class AdminDashbored implements OnInit, AfterViewInit, OnDestroy {
 
   fetchDashboardData(isPoll = false) {
     if (!isPoll) this.dataReady = false;
-    let cachedSession = null;
-    if (isPlatformBrowser(this.platformId)) {
-      cachedSession = sessionStorage.getItem('activeSessionName');
-    }
-    
-    forkJoin({
-      session: this.http.get<any>('/api/active-session').pipe(timeout(8000), catchError(() => of({ sessionName: "Not Set" }))),
-      rules: this.http.get<any[]>('/api/leave-types').pipe(timeout(8000), catchError(() => of([]))),
-      leaves: this.http.get<any[]>('/api/leaves/admin').pipe(timeout(8000), catchError(() => of([]))),
-      staff: this.http.get<any[]>('/api/staff').pipe(timeout(8000), catchError(() => of([])))
-    }).subscribe({
+
+    this.http.get<any>(`/api/dashboard/${this.user.empCode}`).pipe(
+      timeout(15000),
+      catchError(() => of(null))
+    ).subscribe({
       next: (res) => {
+        if (!res) {
+          this.dataReady = true;
+          this.cdr.detectChanges();
+          return;
+        }
         try {
-          const currentSessionLabel = cachedSession || res.session?.sessionName || 'Not Set';
-          this.activeSession = res.session; 
-          
-          if (cachedSession && cachedSession !== res.session?.sessionName) {
-            this.activeSession = { sessionName: currentSessionLabel };
-          }
+          this.activeSession = res.session;
+          const sessionName = res.session?.sessionName || 'Not Set';
           if (isPlatformBrowser(this.platformId)) {
-            sessionStorage.setItem('activeSessionName', currentSessionLabel);
+            sessionStorage.setItem('activeSessionName', sessionName);
           }
 
-          const startDate = new Date(res.session?.startDate);
-          const endDate = new Date(res.session?.endDate);
+          // Stats from all leaves (no date filter needed — session already scoped server-side)
+          this.calculateSystemStats(res.leaves, res.staff, new Date(0), new Date('2099-01-01'));
 
-          // 1. Calculate General Admin Stats
-          this.calculateSystemStats(res.leaves, res.staff, startDate, endDate);
+          // Build quota cards from server-computed balances
+          this.quotaCards = Object.entries(res.balances || {}).map(([name, b]: [string, any]) => ({
+            name,
+            limit: b.limit,
+            remaining: b.balance,
+            percent: b.limit > 0 ? (b.used / b.limit) * 100 : 0,
+            isIncrementing: false,
+            isCarryForward: b.can_carry_forward,
+            carryForward: 0,
+            used: b.used
+          }));
 
-          // 2. Calculate PERSONAL Admin Quotas using Perfect Match logic
-          const normalize = (v: any) => String(v || '').trim();
-          const userDept = normalize(this.user.dept_code !== undefined ? this.user.dept_code : this.user.Dept_Code);
-          const userStaffType = normalize(this.user.staffType || 'Teaching').toLowerCase();
-          
-          const allApplicableRules = res.rules.filter(r => {
-            const rSession = normalize(r.sessionName);
-            if (rSession !== normalize(currentSessionLabel)) return false;
-
-            const rDept = normalize(r.dept_code);
-            return userDept === rDept || rDept === '0' || rDept === '';
-          });
-
-          const bestRulesMap = new Map<string, any>();
-          allApplicableRules.forEach(r => {
-            const name = r.leave_name.toUpperCase().trim();
-            const rStaffType = normalize(r.staffType || 'All').toLowerCase();
-            const existing = bestRulesMap.get(name);
-
-            if (!existing) {
-              bestRulesMap.set(name, r);
-            } else {
-              const existingStaffType = normalize(existing.staffType || 'All').toLowerCase();
-              if (rStaffType === userStaffType) {
-                bestRulesMap.set(name, r);
-              } else if (rStaffType === 'all' && existingStaffType !== userStaffType) {
-                bestRulesMap.set(name, r);
-              }
-            }
-          });
-          
-          let myCurrentRules = Array.from(bestRulesMap.values());
-
-          // 3. Fallback logic
-          if (myCurrentRules.length === 0 && currentSessionLabel && currentSessionLabel !== "Not Set") {
-            const defaultNames = ['CL', 'SL', 'AL', 'VAL', 'EL'];
-            myCurrentRules = defaultNames.map(name => ({
-              leave_name: name,
-              total_yearly_limit: 12,
-              can_carry_forward: ['SL', 'EL'].includes(name)
-            }));
-          }
-
-          if (myCurrentRules.length === 0) {
-            this.dataReady = true;
-            this.cdr.detectChanges();
-            this.tryRenderCharts();
-            return;
-          }
-
-          // 4. Fetch balances specifically for Admin as a staff member
-          const balanceRequests = myCurrentRules.map(r => 
-            this.http.get<any>(`/api/leaves/balance/${this.user.empCode}/${r.leave_name}?sessionName=${currentSessionLabel}`)
-            .pipe(timeout(8000), catchError(() => of({ balance: 0, usedThisYear: 0, limit: r.total_yearly_limit || 12 })))
-          );
-
-          forkJoin(balanceRequests).subscribe({
-            next: (balances: any[]) => {
-              this.quotaCards = myCurrentRules.map((rule, i) => {
-                const b = balances[i] || {};
-                const name = rule.leave_name.toUpperCase().trim();
-                const used = b.usedThisYear || 0;
-                const limit = b.limit || rule.total_yearly_limit || 12;
-
-                return {
-                  name,
-                  limit: limit,
-                  remaining: b.balance ?? 0,
-                  percent: limit > 0 ? (used / limit) * 100 : 0,
-                  isIncrementing: b.isIncrementing,
-                  isCarryForward: rule.can_carry_forward,
-                  carryForward: b.carryForward || 0,
-                  used: used
-                };
-              });
-
-              this.dataReady = true;
-              this.cdr.detectChanges();
-              this.tryRenderCharts();
-
-              // Check for new applications/HOD approvals
-              this.checkActionableLeaves(res.leaves);
-            },
-            error: (err) => {
-              console.error("Admin balance fetch error:", err);
-              this.dataReady = true;
-              this.cdr.detectChanges();
-            }
-          });
+          this.dataReady = true;
+          this.cdr.detectChanges();
+          this.tryRenderCharts();
+          this.checkActionableLeaves(res.leaves);
         } catch (e) {
-          console.error("Dashboard calculation error:", e);
+          console.error('Dashboard calculation error:', e);
           this.dataReady = true;
           this.cdr.detectChanges();
         }
       },
       error: (err) => {
-        console.error("Dashboard API error:", err);
+        console.error('Dashboard API error:', err);
         this.dataReady = true;
         this.cdr.detectChanges();
       }

@@ -243,9 +243,11 @@ const localDB = process.env.VERCEL
     ? mongoose.createConnection()
     : mongoose.createConnection(LOCAL_URI, { serverSelectionTimeoutMS: 2000 });
 const atlasDB = mongoose.createConnection(ATLAS_URI, {
-    serverSelectionTimeoutMS: process.env.VERCEL ? 8000 : 15000,
-    connectTimeoutMS: process.env.VERCEL ? 8000 : 15000,
-    socketTimeoutMS: process.env.VERCEL ? 20000 : 45000,
+    serverSelectionTimeoutMS: process.env.VERCEL ? 9000 : 15000,
+    connectTimeoutMS: process.env.VERCEL ? 9000 : 15000,
+    socketTimeoutMS: process.env.VERCEL ? 25000 : 45000,
+    maxPoolSize: 5,
+    minPoolSize: 1,
     tls: true,
     tlsAllowInvalidCertificates: false,
     retryWrites: true,
@@ -1656,41 +1658,19 @@ app.post('/api/login', async (req, res) => {
         const emailQuery = { "Email": { $regex: new RegExp(`^${email.trim()}$`, 'i') } };
         const query = { ...emailQuery, $or: passwordConditions };
 
-        // --- 1. WAIT FOR ATLAS & ATTEMPT CLOUD LOGIN ---
+        // --- 1. ATTEMPT CLOUD LOGIN (Mongoose buffers query until Atlas connects) ---
         let user = null;
-        let atlasReady = false;
         try {
-            atlasReady = await waitForAtlas(process.env.VERCEL ? 5000 : 8000);
-        } catch(e) { /* ignore */ }
-
-        if (atlasReady) {
-            try {
-                console.log(`📡 [Login] Trying Atlas...`);
-                const cloudUsers = await AtlasUser.find(query).lean();
-                if (cloudUsers && cloudUsers.length > 0) {
-                    user = cloudUsers[0];
-                    console.log(`✅ [Login] Cloud auth successful for: ${user.Name}`);
-                    // Seed user and session locally for future offline use
-                    if (localDB.readyState === 1) {
-                        try { 
-                            await User.replaceOne({ _id: user._id }, { ...user, atlasSynced: true }, { upsert: true });
-                            const localSession = await Session.findOne({});
-                            if (!localSession) {
-                                const cloudSessions = await AtlasSession.find({}).sort({ updatedAt: -1 }).limit(1).lean();
-                                if (cloudSessions.length > 0) {
-                                    await Session.replaceOne({ _id: cloudSessions[0]._id }, { ...cloudSessions[0], atlasSynced: true }, { upsert: true });
-                                    console.log('✅ [Bootstrap] Academic Session seeded locally.');
-                                }
-                            }
-                        } catch(e){ console.warn('Bootstrap seeding failed (non-critical):', e.message); }
-                    }
-                }
-            } catch (e) { 
-                console.error('❌ [Login] Atlas query failed:', e.message);
+            console.log(`📡 [Login] Querying Atlas...`);
+            const cloudUsers = await AtlasUser.find(query).lean();
+            if (cloudUsers && cloudUsers.length > 0) {
+                user = cloudUsers[0];
+                console.log(`✅ [Login] Cloud auth successful for: ${user.Name}`);
             }
-        } else {
-            console.warn('⚠️  [Login] Atlas not reachable. Trying local database...');
+        } catch (e) {
+            console.error('❌ [Login] Atlas query failed:', e.message);
         }
+        const atlasReady = !!user || atlasDB.readyState === 1;
 
         // --- 2. FALLBACK TO LOCAL DATABASE ---
         if (!user) {
@@ -1759,6 +1739,122 @@ app.get('/api/db-status', (req, res) => {
             configured: !!ATLAS_URI
         }
     });
+});
+
+// --- FAST DASHBOARD ENDPOINT: single Atlas round-trip for all dashboard data ---
+app.get('/api/dashboard/:empCode', async (req, res) => {
+    try {
+        const empCode = Number(req.params.empCode);
+        if (isNaN(empCode) || empCode <= 0) return res.status(400).json({ error: 'Invalid empCode' });
+
+        await waitForAtlas(process.env.VERCEL ? 7000 : 10000);
+
+        // Fetch all data in parallel — single Atlas connection shared
+        const [sessions, leaveTypes, leaves, staff] = await Promise.all([
+            AtlasSession.find({}).sort({ updatedAt: -1 }).limit(1).lean(),
+            AtlasLeaveType.find({}).lean(),
+            AtlasLeave.find({}).sort({ From: -1 }).lean(),
+            AtlasUser.find({}).lean()
+        ]);
+
+        const session = sessions[0] || null;
+        const sessionName = session?.sessionName || null;
+
+        // Compute balances for this employee across all leave types
+        let balances = {};
+        if (sessionName) {
+            const user = staff.find(u => u['Employee Code'] === empCode);
+            if (user) {
+                const userDept = String(user.dept_code ?? user['Dept_Code'] ?? '');
+                const userStaffType = String(user.staffType || 'Teaching').toLowerCase();
+
+                const applicableTypes = leaveTypes.filter(lt => {
+                    if (lt.sessionName !== sessionName) return false;
+                    const ld = String(lt.dept_code ?? '');
+                    return ld === '0' || ld === '' || ld === userDept;
+                });
+
+                const uniqueTypes = new Map();
+                applicableTypes.forEach(lt => {
+                    const name = lt.leave_name.toUpperCase().trim();
+                    const lst = String(lt.staffType || 'All').toLowerCase();
+                    const existing = uniqueTypes.get(name);
+                    if (!existing || lst === userStaffType) uniqueTypes.set(name, lt);
+                });
+
+                for (const [typeName, rule] of uniqueTypes) {
+                    const myLeaves = leaves.filter(l =>
+                        l.Emp_CODE === empCode &&
+                        l.sessionName === sessionName &&
+                        String(l['Type of Leave'] || '').toUpperCase().trim() === typeName &&
+                        ['Approved', 'HOD Approved', 'Final Approved'].includes(l.Status)
+                    );
+                    const used = myLeaves.reduce((s, l) => s + Number(l['Total Days'] || 0), 0);
+                    const limit = Number(rule.total_yearly_limit) || 0;
+                    const balance = limit > 0 ? Math.max(0, limit - used) : 0;
+                    balances[typeName] = { used, limit, balance, can_carry_forward: rule.can_carry_forward };
+                }
+            }
+        }
+
+        res.json({ session, leaveTypes, leaves, staff, balances });
+    } catch (err) {
+        console.error('[Dashboard] Error:', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// --- FAST STAFF DASHBOARD ENDPOINT ---
+app.get('/api/staff-dashboard/:empCode', async (req, res) => {
+    try {
+        const empCode = Number(req.params.empCode);
+        if (isNaN(empCode) || empCode <= 0) return res.status(400).json({ error: 'Invalid empCode' });
+
+        await waitForAtlas(process.env.VERCEL ? 7000 : 10000);
+
+        const [sessions, leaveTypes, myLeaves] = await Promise.all([
+            AtlasSession.find({}).sort({ updatedAt: -1 }).limit(1).lean(),
+            AtlasLeaveType.find({}).lean(),
+            AtlasLeave.find({ Emp_CODE: empCode }).sort({ From: -1 }).lean()
+        ]);
+
+        const session = sessions[0] || null;
+        const sessionName = session?.sessionName || null;
+
+        const user = await AtlasUser.findOne({ 'Employee Code': empCode }).lean();
+        const userDept = String(user?.dept_code ?? user?.['Dept_Code'] ?? '');
+
+        let balances = {};
+        if (sessionName) {
+            const applicableTypes = leaveTypes.filter(lt => {
+                if (lt.sessionName !== sessionName) return false;
+                const ld = String(lt.dept_code ?? '');
+                return ld === '0' || ld === '' || ld === userDept;
+            });
+            const uniqueTypes = new Map();
+            applicableTypes.forEach(lt => {
+                const name = lt.leave_name.toUpperCase().trim();
+                const existing = uniqueTypes.get(name);
+                if (!existing) uniqueTypes.set(name, lt);
+            });
+            for (const [typeName, rule] of uniqueTypes) {
+                const usedLeaves = myLeaves.filter(l =>
+                    l.sessionName === sessionName &&
+                    String(l['Type of Leave'] || '').toUpperCase().trim() === typeName &&
+                    ['Approved', 'HOD Approved', 'Final Approved'].includes(l.Status)
+                );
+                const used = usedLeaves.reduce((s, l) => s + Number(l['Total Days'] || 0), 0);
+                const limit = Number(rule.total_yearly_limit) || 0;
+                const balance = limit > 0 ? Math.max(0, limit - used) : 0;
+                balances[typeName] = { used, limit, balance, can_carry_forward: rule.can_carry_forward };
+            }
+        }
+
+        res.json({ session, leaveTypes, history: myLeaves, balances });
+    } catch (err) {
+        console.error('[StaffDashboard] Error:', err.message);
+        res.status(500).json({ error: err.message });
+    }
 });
 
 app.get('/api/leaves/staff/:empCode', async (req, res) => {
