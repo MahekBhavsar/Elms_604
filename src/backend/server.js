@@ -33,11 +33,13 @@ const os = require('os');
 
 // --- Windows Data Directory Helper ---
 // Ensures we don't try to write to Program Files (which causes Code 1 crash)
+// On Vercel the filesystem is read-only except /tmp
 function getDataDir() {
+    if (process.env.VERCEL) return '/tmp';
     const appName = 'ELMS-Desktop';
     const baseDir = process.env.APPDATA || (process.platform === 'darwin' ? path.join(os.homedir(), 'Library', 'Preferences') : path.join(os.homedir(), '.local', 'share'));
     const dataDir = path.join(baseDir, appName);
-    if (!fs.existsSync(dataDir)) { fs.mkdirSync(dataDir, { recursive: true }); }
+    try { if (!fs.existsSync(dataDir)) { fs.mkdirSync(dataDir, { recursive: true }); } } catch (e) {}
     return dataDir;
 }
 
@@ -146,13 +148,14 @@ function generateEmailTemplate(headerTitle, message, detailsHtml, color = '#1e3c
 
 // --- File Storage Setup ---
 // Primary: %APPDATA%/ELMS-Desktop/uploads  (Desktop / production writes here)
+// On Vercel: /tmp/uploads (ephemeral, files served from Atlas instead)
 const uploadDir = path.join(_dirname, 'uploads');
-if (!fs.existsSync(uploadDir)) { fs.mkdirSync(uploadDir, { recursive: true }); }
+try { if (!fs.existsSync(uploadDir)) { fs.mkdirSync(uploadDir, { recursive: true }); } } catch (e) {}
 
 // Secondary fallback: <project-root>/uploads  (dev-mode writes may land here)
-const projectUploadDir = path.join(__dirname, '../../uploads');
-if (!fs.existsSync(projectUploadDir)) {
-    try { fs.mkdirSync(projectUploadDir, { recursive: true }); } catch (e) {}
+const projectUploadDir = process.env.VERCEL ? '/tmp' : path.join(__dirname, '../../uploads');
+if (!process.env.VERCEL) {
+    try { if (!fs.existsSync(projectUploadDir)) { fs.mkdirSync(projectUploadDir, { recursive: true }); } } catch (e) {}
 }
 
 // --- SMART UPLOAD ROUTE (With Cloud Recovery) ---
@@ -234,7 +237,10 @@ const ATLAS_URI = ATLAS_URI_DIRECT;
 const LOCAL_URI = process.env.MONGO_LOCAL_URI || 'mongodb://127.0.0.1:27017/employeeDB';
 
 // Initialize connections
-const localDB = mongoose.createConnection(LOCAL_URI, { serverSelectionTimeoutMS: 2000 });
+// On Vercel skip local MongoDB entirely — it will never be reachable
+const localDB = process.env.VERCEL
+    ? { readyState: 0, model: () => {}, on: () => {} }
+    : mongoose.createConnection(LOCAL_URI, { serverSelectionTimeoutMS: 2000 });
 const atlasDB = mongoose.createConnection(ATLAS_URI, {
     serverSelectionTimeoutMS: 15000,
     connectTimeoutMS: 15000,
@@ -245,10 +251,12 @@ const atlasDB = mongoose.createConnection(ATLAS_URI, {
     w: 'majority'
 });
 
-localDB.on('connected', () => console.log('🏠 LOCAL ACTIVE: Connected to Local Database'));
-localDB.on('error', () => {
-    console.warn('💡 INFO: Local MongoDB not found. App will run in Cloud-Only mode.');
-});
+if (!process.env.VERCEL) {
+    localDB.on('connected', () => console.log('🏠 LOCAL ACTIVE: Connected to Local Database'));
+    localDB.on('error', () => {
+        console.warn('💡 INFO: Local MongoDB not found. App will run in Cloud-Only mode.');
+    });
+}
 
 atlasDB.on('connecting', () => console.log('⏳ ATLAS: Attempting to connect to Cloud Database...'));
 atlasDB.on('connected', () => console.log('🌐 CLOUD ACTIVE: Connected to MongoDB Atlas (Snehal)'));
