@@ -237,14 +237,15 @@ const ATLAS_URI = ATLAS_URI_DIRECT;
 const LOCAL_URI = process.env.MONGO_LOCAL_URI || 'mongodb://127.0.0.1:27017/employeeDB';
 
 // Initialize connections
-// On Vercel skip local MongoDB entirely — it will never be reachable
+// On Vercel: create a disconnected (never-connecting) local connection so all
+// mongoose.model() calls succeed but readyState stays 0, forcing Atlas fallback.
 const localDB = process.env.VERCEL
-    ? { readyState: 0, model: () => {}, on: () => {} }
+    ? mongoose.createConnection()
     : mongoose.createConnection(LOCAL_URI, { serverSelectionTimeoutMS: 2000 });
 const atlasDB = mongoose.createConnection(ATLAS_URI, {
-    serverSelectionTimeoutMS: 15000,
-    connectTimeoutMS: 15000,
-    socketTimeoutMS: 45000,
+    serverSelectionTimeoutMS: process.env.VERCEL ? 8000 : 15000,
+    connectTimeoutMS: process.env.VERCEL ? 8000 : 15000,
+    socketTimeoutMS: process.env.VERCEL ? 20000 : 45000,
     tls: true,
     tlsAllowInvalidCertificates: false,
     retryWrites: true,
@@ -1659,7 +1660,7 @@ app.post('/api/login', async (req, res) => {
         let user = null;
         let atlasReady = false;
         try {
-            atlasReady = await waitForAtlas(8000);
+            atlasReady = await waitForAtlas(process.env.VERCEL ? 5000 : 8000);
         } catch(e) { /* ignore */ }
 
         if (atlasReady) {
