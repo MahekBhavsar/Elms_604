@@ -45,7 +45,10 @@ export class Login {
           this.router.navigate(['/staff-dashboard']);
         }
       },
-      error: (err) => this.errorMsg = err.error?.error || "Connection Failed. Is the backend running?"
+      error: (err) => {
+        const raw = err?.error?.error || err?.error?.message || err?.message || err?.statusText;
+        this.errorMsg = typeof raw === 'string' ? raw : 'Connection failed. Please check your credentials and try again.';
+      }
     });
   }
 }
