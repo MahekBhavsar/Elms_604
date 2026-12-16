@@ -1,10 +1,8 @@
 <style>
-  /* Education-themed background with an overlay */
+  /* Education-themed background */
   .bg-education {
-    background: linear-gradient(rgba(10, 30, 60, 0.7), rgba(10, 30, 60, 0.8)),
-      url('https://images.unsplash.com/photo-1523050854058-8df90110c9f1?q=80&w=2070&auto=format&fit=crop') no-repeat center center;
-    background-size: cover;
-    background-attachment: fixed;
+    background: linear-gradient(135deg, #0a1628 0%, #1a3a6b 40%, #0d6efd 100%);
+    min-height: 100vh;
   }
 
   /* Glassmorphism card effect */
@@ -120,7 +118,7 @@
           (click)="onLogin()" [disabled]="loading">
           @if (loading) {
             <span class="spinner-border spinner-border-sm me-2" role="status" aria-hidden="true"></span>
-            Connecting...
+            {{ loadingMsg }}
           } @else {
             Sign In
             <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" fill="currentColor"

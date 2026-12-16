@@ -243,9 +243,9 @@ const localDB = process.env.VERCEL
     ? mongoose.createConnection()
     : mongoose.createConnection(LOCAL_URI, { serverSelectionTimeoutMS: 2000 });
 const atlasDB = mongoose.createConnection(ATLAS_URI, {
-    serverSelectionTimeoutMS: process.env.VERCEL ? 9000 : 15000,
-    connectTimeoutMS: process.env.VERCEL ? 9000 : 15000,
-    socketTimeoutMS: process.env.VERCEL ? 25000 : 45000,
+    serverSelectionTimeoutMS: process.env.VERCEL ? 6000 : 15000,
+    connectTimeoutMS: process.env.VERCEL ? 6000 : 15000,
+    socketTimeoutMS: process.env.VERCEL ? 8000 : 45000,
     maxPoolSize: 5,
     minPoolSize: 1,
     tls: true,
@@ -1727,6 +1727,17 @@ app.post('/api/login', async (req, res) => {
 });
 
 // Diagnostic Endpoint to check Cloud/Local connectivity
+// Warmup endpoint — call this immediately on page load to prime the Atlas connection
+// so that the actual login request hits a warm connection
+app.get('/api/warmup', async (req, res) => {
+    try {
+        await waitForAtlas(process.env.VERCEL ? 7000 : 10000);
+        res.json({ ready: atlasDB.readyState === 1, state: atlasDB.readyState });
+    } catch (e) {
+        res.json({ ready: false });
+    }
+});
+
 app.get('/api/db-status', (req, res) => {
     res.json({
         local: {
