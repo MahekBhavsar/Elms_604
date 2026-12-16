@@ -243,9 +243,9 @@ const localDB = process.env.VERCEL
     ? mongoose.createConnection()
     : mongoose.createConnection(LOCAL_URI, { serverSelectionTimeoutMS: 2000 });
 const atlasDB = mongoose.createConnection(ATLAS_URI, {
-    serverSelectionTimeoutMS: process.env.VERCEL ? 6000 : 15000,
-    connectTimeoutMS: process.env.VERCEL ? 6000 : 15000,
-    socketTimeoutMS: process.env.VERCEL ? 8000 : 45000,
+    serverSelectionTimeoutMS: process.env.VERCEL ? 20000 : 15000,
+    connectTimeoutMS: process.env.VERCEL ? 20000 : 15000,
+    socketTimeoutMS: process.env.VERCEL ? 25000 : 45000,
     maxPoolSize: 5,
     minPoolSize: 1,
     tls: true,
