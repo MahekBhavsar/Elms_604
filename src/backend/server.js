@@ -231,10 +231,10 @@ app.get('/api/uploads/check/:filename', async (req, res) => {
 // IMPORTANT: Credentials are baked in — NO .env file required on client machines.
 // Always use the direct shard-style URI (port 27017), NOT mongodb+srv://, because
 // +srv requires DNS SRV lookups which are blocked on many corporate/college networks.
-const ATLAS_URI_DIRECT = 'mongodb+srv://snehaljoshihappysoul_db_user:jmJk0zbC9dqTt5U8@cluster0.bnen0s3.mongodb.net/employeeDB?appName=Cluster0&retryWrites=true&w=majority';
+const ATLAS_URI_DIRECT = 'mongodb+srv://snehaljoshihappysoul_db_user:jmJk0zbC9dqTt5U8@cluster0.bnen0s3.mongodb.net/elmsDemo?appName=Cluster0&retryWrites=true&w=majority';
 // .env override is only useful for dev overrides — never needed by clients
 const ATLAS_URI = ATLAS_URI_DIRECT;
-const LOCAL_URI = process.env.MONGO_LOCAL_URI || 'mongodb://127.0.0.1:27017/employeeDB';
+const LOCAL_URI = process.env.MONGO_LOCAL_URI || 'mongodb://127.0.0.1:27017/elmsDemo';
 
 // Initialize connections
 // On Vercel: create a disconnected (never-connecting) local connection so all
